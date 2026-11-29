@@ -1371,6 +1371,8 @@ inline void TrackIdle(std::shared_ptr<Win> const& win, double seconds, std::func
         auto at = args.GetCurrentPoint(content).Position();
         if (at.X >= 0 && at.Y >= 0 && at.X < content.ActualWidth() && at.Y < content.ActualHeight()) return;
         win->mouse = Win::Mouse::Outside;
+        // A control it left without an exit of its own is hovered no more.
+        ClearHovers();
 #if BERN_WINUI
         SyncIdleCursor(*win);
 #endif

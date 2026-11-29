@@ -1276,6 +1276,62 @@ inline void MoveTo(xaml::UIElement const& moving, StyleDef const& style, StyleSt
         look.opacity.value_or(1), motion);
 }
 
+/// The styled controls under the mouse, each with what restyles it. A mouse
+/// that leaves the window fast, or over a part that takes its exit, sends
+/// the control no `PointerExited`; `ClearHovers` ends their hover then.
+inline std::vector<std::pair<std::weak_ptr<StyleState>, std::function<void()>>>& Hovered() {
+    static std::vector<std::pair<std::weak_ptr<StyleState>, std::function<void()>>> hovered;
+    return hovered;
+}
+
+/// End the hover and press of every styled control: the mouse is outside
+/// the app's windows.
+inline void ClearHovers() {
+    auto hovered = std::move(Hovered());
+    Hovered().clear();
+    for (auto const& [weak, changed] : hovered) {
+        auto state = weak.lock();
+        if (!state || (!state->hover && !state->pressed)) continue;
+        state->hover = false;
+        state->pressed = false;
+        changed();
+    }
+}
+
+#if BERN_WINUI
+/// While a styled control is hovered, look for a mouse that has left the
+/// app's windows without an exit, and end the hover.
+inline void WatchHovers() {
+    static xaml::DispatcherTimer timer{nullptr};
+    if (!timer) {
+        timer = xaml::DispatcherTimer();
+        timer.Interval(std::chrono::milliseconds(120));
+        timer.Tick([](auto&&, auto&&) {
+            auto& hovered = Hovered();
+            std::erase_if(hovered, [](auto const& entry) {
+                auto state = entry.first.lock();
+                return !state || !state->hover;
+            });
+            if (hovered.empty()) {
+                timer.Stop();
+                return;
+            }
+            // A pressed button holds the mouse, and hears its release.
+            if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000)) return;
+            POINT at{};
+            if (!GetCursorPos(&at)) return;
+            DWORD process = 0;
+            HWND under = WindowFromPoint(at);
+            if (under) GetWindowThreadProcessId(under, &process);
+            if (process == GetCurrentProcessId()) return;
+            timer.Stop();
+            ClearHovers();
+        });
+    }
+    if (!timer.IsEnabled()) timer.Start();
+}
+#endif
+
 /// Follow the pointer, keys and focus of `control`, calling `changed`.
 inline void TrackState(xaml::UIElement const& control, std::shared_ptr<StyleState> state, std::function<void()> changed) {
     auto set = [state, changed](bool StyleState::* member, bool value) {
@@ -1283,12 +1339,26 @@ inline void TrackState(xaml::UIElement const& control, std::shared_ptr<StyleStat
         state.get()->*member = value;
         changed();
     };
+    auto hover = [state, changed, set](bool value) {
+        auto& hovered = Hovered();
+        std::erase_if(hovered, [&state](auto const& entry) {
+            auto other = entry.first.lock();
+            return !other || other == state;
+        });
+        if (value) {
+            hovered.emplace_back(state, changed);
+#if BERN_WINUI
+            WatchHovers();
+#endif
+        }
+        set(&StyleState::hover, value);
+    };
     using PointerHandler = xaml::Input::PointerEventHandler;
-    control.AddHandler(xaml::UIElement::PointerEnteredEvent(), winrt::box_value(PointerHandler([set](auto&&, xaml::Input::PointerRoutedEventArgs const& args) {
-        if (args.Pointer().PointerDeviceType() == PointerKind::Mouse) set(&StyleState::hover, true);
+    control.AddHandler(xaml::UIElement::PointerEnteredEvent(), winrt::box_value(PointerHandler([hover](auto&&, xaml::Input::PointerRoutedEventArgs const& args) {
+        if (args.Pointer().PointerDeviceType() == PointerKind::Mouse) hover(true);
     })), true);
-    control.AddHandler(xaml::UIElement::PointerExitedEvent(), winrt::box_value(PointerHandler([set](auto&&, auto&&) {
-        set(&StyleState::hover, false);
+    control.AddHandler(xaml::UIElement::PointerExitedEvent(), winrt::box_value(PointerHandler([set, hover](auto&&, auto&&) {
+        hover(false);
         set(&StyleState::pressed, false);
     })), true);
     control.AddHandler(xaml::UIElement::PointerPressedEvent(), winrt::box_value(PointerHandler([set](auto&&, auto&&) { set(&StyleState::pressed, true); })), true);
