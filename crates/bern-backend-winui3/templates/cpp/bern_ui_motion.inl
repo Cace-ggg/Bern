@@ -1276,26 +1276,148 @@ inline void MoveTo(xaml::UIElement const& moving, StyleDef const& style, StyleSt
         look.opacity.value_or(1), motion);
 }
 
-/// The styled controls under the mouse, each with what restyles it. A mouse
-/// that leaves the window fast, or over a part that takes its exit, sends
-/// the control no `PointerExited`; `ClearHovers` ends their hover then.
-inline std::vector<std::pair<std::weak_ptr<StyleState>, std::function<void()>>>& Hovered() {
-    static std::vector<std::pair<std::weak_ptr<StyleState>, std::function<void()>>> hovered;
+/// A `blur` sprite in the tree, and its radius.
+struct BlurSprite {
+    composition::CompositionEffectBrush brush{nullptr};
+    composition::SpriteVisual sprite{nullptr};
+    std::shared_ptr<float> deviation;
+};
+
+inline std::map<uint64_t, BlurSprite>& BlurSprites() {
+    static std::map<uint64_t, BlurSprite> sprites;
+    return sprites;
+}
+
+/// Draw the `blur` sprites again, now and for a moment on. A sprite blurs
+/// what lies beneath it, and can keep showing a hover background that has
+/// since gone; a changed radius makes it take what is there now.
+inline void RedrawBlurs() {
+    static int left = 0;
+    static bool flip = false;
+    auto redraw = [] {
+        flip = !flip;
+        for (auto const& [id, blur] : BlurSprites()) {
+            if (!blur.sprite.IsVisible()) continue;
+            blur.brush.Properties().InsertScalar(L"Blur.Deviation", *blur.deviation + (flip ? 0.02f : 0.0f));
+        }
+    };
+    if (BlurSprites().empty()) return;
+    redraw();
+#if BERN_WINUI
+    static xaml::DispatcherTimer timer{nullptr};
+    if (!timer) {
+        timer = xaml::DispatcherTimer();
+        timer.Interval(std::chrono::milliseconds(60));
+        timer.Tick([redraw](auto&&, auto&&) {
+            redraw();
+            if (--left <= 0) timer.Stop();
+        });
+    }
+    left = 8;
+    if (!timer.IsEnabled()) timer.Start();
+#endif
+}
+
+/// A styled control under the mouse, and what restyles it.
+struct HoverEntry {
+    std::weak_ptr<StyleState> state;
+    std::function<void()> changed;
+    winrt::weak_ref<xaml::UIElement> control;
+};
+
+/// The styled controls under the mouse. A mouse that moves fast, leaves the
+/// window, or leaves over a part that takes its exit sends the control no
+/// `PointerExited`; `ClearHovers` ends their hover then.
+inline std::vector<HoverEntry>& Hovered() {
+    static std::vector<HoverEntry> hovered;
     return hovered;
 }
 
-/// End the hover and press of every styled control: the mouse is outside
-/// the app's windows.
-inline void ClearHovers() {
+/// Whether `outer` is `inner` or holds it.
+inline bool HoldsElement(xaml::UIElement const& outer, xaml::UIElement const& inner) {
+    xaml::DependencyObject target = outer;
+    xaml::DependencyObject at = inner;
+    while (at) {
+        if (at == target) return true;
+        at = media::VisualTreeHelper::GetParent(at);
+    }
+    return false;
+}
+
+/// A button draws its hover from its own visual state, which an unheard
+/// exit leaves on: show its resting state again.
+inline void RestButton(xaml::UIElement const& control) {
+    auto button = control.try_as<controls::Primitives::ButtonBase>();
+    if (!button || !button.IsEnabled()) return;
+    // Disabling a button makes it forget the pointer; a focused one would
+    // lose its focus, so that one only shows the resting state.
+    if (button.FocusState() == xaml::FocusState::Unfocused) {
+        button.IsEnabled(false);
+        button.IsEnabled(true);
+    }
+    xaml::VisualStateManager::GoToState(button, L"Normal", false);
+}
+
+/// The window the mouse was last seen in.
+struct MouseSpot {
+    winrt::weak_ref<xaml::XamlRoot> root;
+    HWND hwnd = nullptr;
+};
+
+inline MouseSpot& LastMouse() {
+    static MouseSpot spot;
+    return spot;
+}
+
+/// Whether the mouse is no longer over `control`, a control of the window
+/// it was last seen in: content that scrolls or moves under a mouse sends
+/// the control no exit.
+inline bool MouseLeft(xaml::UIElement const& control) {
+    auto const& spot = LastMouse();
+    auto root = spot.root.get();
+    auto element = control.try_as<xaml::FrameworkElement>();
+    POINT cursor{};
+    if (!root || !spot.hwnd || !element || !GetCursorPos(&cursor) || !ScreenToClient(spot.hwnd, &cursor)) return false;
+    try {
+        if (element.XamlRoot() != root) return false;
+        double scale = root.RasterizationScale();
+        if (scale <= 0) return false;
+        double x = cursor.x / scale, y = cursor.y / scale;
+        auto bounds = element.TransformToVisual(nullptr).TransformBounds(
+            {0, 0, static_cast<float>(element.ActualWidth()), static_cast<float>(element.ActualHeight())});
+        return x < bounds.X - 1 || y < bounds.Y - 1 || x > bounds.X + bounds.Width + 1 || y > bounds.Y + bounds.Height + 1;
+    } catch (winrt::hresult_error const&) {
+        return false;
+    }
+}
+
+/// End the hover and press of the styled controls `ends` names.
+template <class Ends> void EndHovers(Ends ends) {
     auto hovered = std::move(Hovered());
     Hovered().clear();
-    for (auto const& [weak, changed] : hovered) {
-        auto state = weak.lock();
-        if (!state || (!state->hover && !state->pressed)) continue;
+    for (auto const& entry : hovered) {
+        auto state = entry.state.lock();
+        auto control = entry.control.get();
+        if (!state || !control) continue;
+        if (!ends(control)) {
+            Hovered().push_back(entry);
+            continue;
+        }
+        RestButton(control);
+        if (!state->hover && !state->pressed) continue;
         state->hover = false;
         state->pressed = false;
-        changed();
+        entry.changed();
+        RedrawBlurs();
     }
+}
+
+/// End the hover and press of the styled controls the mouse has left:
+/// it is over `keep`, so those that hold `keep` stay, and so do those it
+/// is still within. Without `keep` it is outside the app's windows, and
+/// every hover ends.
+inline void ClearHovers(xaml::UIElement const& keep = nullptr) {
+    EndHovers([&keep](xaml::UIElement const& control) { return !keep || (!HoldsElement(control, keep) && MouseLeft(control)); });
 }
 
 #if BERN_WINUI
@@ -1305,11 +1427,11 @@ inline void WatchHovers() {
     static xaml::DispatcherTimer timer{nullptr};
     if (!timer) {
         timer = xaml::DispatcherTimer();
-        timer.Interval(std::chrono::milliseconds(120));
+        timer.Interval(std::chrono::milliseconds(50));
         timer.Tick([](auto&&, auto&&) {
             auto& hovered = Hovered();
             std::erase_if(hovered, [](auto const& entry) {
-                auto state = entry.first.lock();
+                auto state = entry.state.lock();
                 return !state || !state->hover;
             });
             if (hovered.empty()) {
@@ -1323,9 +1445,12 @@ inline void WatchHovers() {
             DWORD process = 0;
             HWND under = WindowFromPoint(at);
             if (under) GetWindowThreadProcessId(under, &process);
-            if (process == GetCurrentProcessId()) return;
-            timer.Stop();
-            ClearHovers();
+            if (process != GetCurrentProcessId()) {
+                timer.Stop();
+                ClearHovers();
+                return;
+            }
+            EndHovers([](xaml::UIElement const& control) { return MouseLeft(control); });
         });
     }
     if (!timer.IsEnabled()) timer.Start();
@@ -1338,15 +1463,19 @@ inline void TrackState(xaml::UIElement const& control, std::shared_ptr<StyleStat
         if (state.get()->*member == value) return;
         state.get()->*member = value;
         changed();
+        if (member == &StyleState::hover || member == &StyleState::pressed) RedrawBlurs();
     };
-    auto hover = [state, changed, set](bool value) {
+    auto hover = [state, changed, set, weak = winrt::make_weak(control)](bool value) {
+        auto control = weak.get();
+        // The mouse is here now: the hovers it left without an exit end.
+        if (value && control) ClearHovers(control);
         auto& hovered = Hovered();
         std::erase_if(hovered, [&state](auto const& entry) {
-            auto other = entry.first.lock();
+            auto other = entry.state.lock();
             return !other || other == state;
         });
-        if (value) {
-            hovered.emplace_back(state, changed);
+        if (value && control) {
+            hovered.push_back(HoverEntry{state, changed, weak});
 #if BERN_WINUI
             WatchHovers();
 #endif
@@ -1680,6 +1809,7 @@ private:
 struct BlurLayer {
     composition::CompositionEffectBrush brush{nullptr};
     composition::SpriteVisual sprite{nullptr};
+    std::shared_ptr<float> deviation;
 };
 
 inline BlurLayer Blur(xaml::UIElement const& element, double radius, double corner) {
@@ -1696,12 +1826,20 @@ inline BlurLayer Blur(xaml::UIElement const& element, double radius, double corn
     shape.CornerRadius(float2{float(corner), float(corner)});
     sprite.Clip(compositor.CreateGeometricClip(shape));
     xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(element, sprite);
+    auto deviation = std::make_shared<float>(float((std::max)(0.0, radius)));
+    static uint64_t next = 0;
+    uint64_t id = ++next;
+    BlurSprite entry{brush, sprite, deviation};
+    auto framework = element.as<xaml::FrameworkElement>();
+    framework.Loaded([id, entry](auto&&, auto&&) { BlurSprites()[id] = entry; });
+    framework.Unloaded([id](auto&&, auto&&) { BlurSprites().erase(id); });
+    if (framework.IsLoaded()) BlurSprites()[id] = entry;
     element.as<xaml::FrameworkElement>().SizeChanged([sprite, shape](auto&&, xaml::SizeChangedEventArgs const& args) {
         float2 size{args.NewSize().Width, args.NewSize().Height};
         sprite.Size(size);
         shape.Size(size);
     });
-    return {brush, sprite};
+    return {brush, sprite, deviation};
 }
 
 /// A blur's radius that follows state, springing to each new value with
@@ -1710,6 +1848,7 @@ inline void FollowBlur(BlurLayer const& layer, Ctx const& ctx, Len const& radius
     BindLen(ctx, radius, motion, [layer](double now) {
         bool active = now > 0.01;
         layer.sprite.IsVisible(active);
+        *layer.deviation = float(now);
         if (active) layer.brush.Properties().InsertScalar(L"Blur.Deviation", float(now));
     });
 }

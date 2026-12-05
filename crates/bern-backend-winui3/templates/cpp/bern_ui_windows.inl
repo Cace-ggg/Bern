@@ -1326,6 +1326,7 @@ inline void TrackIdle(std::shared_ptr<Win> const& win, double seconds, std::func
         }
         win->mouse = Win::Mouse::At;
         win->mousePoint = args.GetCurrentPoint(nullptr).Position();
+        if (win->root && win->hwnd) B::LastMouse() = B::MouseSpot{winrt::make_weak(win->root.XamlRoot()), win->hwnd};
     };
     // Only a pointer that really moved counts: a window whose frame changes,
     // as an immersive one's does, gets moves where the pointer stayed.
